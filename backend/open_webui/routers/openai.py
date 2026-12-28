@@ -503,6 +503,66 @@ async def count_anthropic_tokens(request: Request, form_data: dict, user: UserMo
         await cleanup_response(response)
 
 
+class LocalRuntimeForm(BaseModel):
+    model: str
+    session: str | None = None
+    config: dict | None = None
+
+
+@router.post('/runtime/{operation}')
+async def local_runtime(
+    operation: str,
+    form_data: LocalRuntimeForm,
+    request: Request,
+    user=Depends(get_verified_user),
+):
+    """Use the model's configured provider; never accept an upstream URL or key from a browser."""
+    if operation not in {'status', 'lease', 'release', 'configure'}:
+        raise HTTPException(404, 'Unknown runtime operation')
+    if operation == 'configure' and user.role != 'admin':
+        raise HTTPException(403, 'Only administrators can change model load settings')
+    if not await Config.get('openai.enable'):
+        raise HTTPException(503, 'OpenAI API is disabled')
+    model_info = await get_model_info(request, form_data.model)
+    await check_model_access(user, model_info, BYPASS_MODEL_ACCESS_CONTROL)
+    model_id = model_info.base_model_id if model_info and model_info.base_model_id else form_data.model
+    models = request.app.state.OPENAI_MODELS
+    if model_id not in models:
+        await get_all_models(request, user=user)
+        models = request.app.state.OPENAI_MODELS
+    model = models.get(model_id)
+    if not model or not model.get('mac_agent') or 'urlIdx' not in model:
+        raise HTTPException(404, 'This model has no managed local runtime')
+    url, key, api_config = await get_openai_connection(model['urlIdx'])
+    if not api_config.get('enable', True):
+        raise HTTPException(503, 'Connection is disabled')
+    headers, cookies = await get_headers_and_cookies(request, url, key, api_config, user=user)
+    payload = {
+        'model': strip_provider_model_prefix(model_id, api_config.get('prefix_id')),
+    }
+    if operation in {'lease', 'release'}:
+        session_id = form_data.session or ''
+        if not session_id or len(session_id) > 100:
+            raise HTTPException(422, 'Invalid session identifier')
+        payload['session'] = f'{user.id}:{session_id}'
+    if operation == 'configure':
+        payload['config'] = form_data.config
+    session = await get_session()
+    try:
+        async with session.post(
+            f'{url.rstrip("/")}/runtime/{operation}',
+            json=payload,
+            headers=headers,
+            cookies=cookies,
+            ssl=AIOHTTP_CLIENT_SESSION_SSL,
+            timeout=aiohttp.ClientTimeout(total=660 if operation == 'configure' else 30),
+        ) as response:
+            data = await response.json(loads=JSONCodec.loads)
+            return JSONResponse(status_code=response.status, content=data)
+    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+        raise HTTPException(503, 'The Mac model service is unavailable')
+
+
 @router.get('/config')
 async def get_config(request: Request, user=Depends(get_admin_user)):
     return await get_openai_config()

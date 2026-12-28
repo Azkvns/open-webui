@@ -4,6 +4,7 @@
 	import { resolveToolApprovalMode } from '$lib/utils/toolPermissions';
 	import type { AppLayoutContext, MachineContext } from '$lib/types';
 	import { setChatContext } from './context';
+	import LocalModelSession from './Controls/LocalModelSession.svelte';
 	import {
 		estimateRequestTokens,
 		captureUsageCheckpoint,
@@ -6620,6 +6621,8 @@
 		}
 	};
 </script>
+
+<LocalModelSession {selectedModels} />
 
 {#snippet renderChatMenu()}
 	<ChatMenu
