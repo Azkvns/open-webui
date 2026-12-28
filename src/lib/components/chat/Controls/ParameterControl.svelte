@@ -7,7 +7,9 @@
 	export let value: number | boolean | null | undefined = undefined;
 	export let actual: number | boolean | undefined = undefined;
 	export let disabled = false;
-	export let actualLabel = 'Applied';
+	export let actualLabel: 'Applied' | 'Last request' = 'Applied';
+	$: translatedActualLabel =
+		actualLabel === 'Applied' ? $i18n.t('Applied') : $i18n.t('Last request');
 	export let inheritActual = true;
 	export let onChange: (value: number | boolean | null) => void = () => {};
 	$: enabled = value !== undefined && value !== null;
@@ -80,6 +82,6 @@
 		</div>
 	{/if}
 	{#if actual !== undefined}
-		<p class="text-[0.6875rem] text-base-500">{$i18n.t(actualLabel)}: {String(actual)}</p>
+		<p class="text-[0.6875rem] text-base-500">{translatedActualLabel}: {String(actual)}</p>
 	{/if}
 </div>

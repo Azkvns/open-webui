@@ -35,6 +35,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import json, time
+          from http.client import HTTPException
           from pathlib import Path
           from urllib.request import Request, urlopen
           from urllib.error import HTTPError, URLError
@@ -43,10 +44,11 @@ jobs:
           for attempt in range(20):
               try:
                   urlopen(url, timeout=5)
+                  raise AssertionError('Unauthenticated request must fail')
               except HTTPError as error:
                   assert error.code == 401, error.code
                   break
-              except URLError:
+              except (URLError, OSError, HTTPException):
                   if attempt == 19:
                       raise
                   time.sleep(1)
@@ -58,5 +60,7 @@ jobs:
               assert error.code == 503, error.code
           print('Container authentication and API-only runtime handling passed')
           PY
+      - if: failure()
+        run: docker compose -f extras/mac-model-agent/compose.yaml logs --no-color
       - if: always()
         run: docker compose -f extras/mac-model-agent/compose.yaml down
