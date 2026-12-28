@@ -6117,5 +6117,13 @@
 	"YouTube": "YouTube",
 	"YouTube video player": "YouTube video player",
 	"Zoom in": "Zoom in",
-	"Zoom out": "Zoom out"
+	"Zoom out": "Zoom out",
+	"Applied": "Applied",
+	"Last request": "Last request",
+	"Active requests": "Active requests",
+	"Auto unload": "Auto unload",
+	"Inference parameters": "Inference parameters",
+	"Model loading": "Model loading",
+	"Unset parameters use runtime defaults. A dash means the runtime has not reported a value.": "Unset parameters use runtime defaults. A dash means the runtime has not reported a value.",
+	"Load settings are shared by all sessions. Apply reloads the model when it is loaded.": "Load settings are shared by all sessions. Apply reloads the model when it is loaded."
 }

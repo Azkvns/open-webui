@@ -6213,5 +6213,13 @@
 	"YouTube": "YouTube",
 	"YouTube video player": "Видеоплеер YouTube",
 	"Zoom in": "Увеличить",
-	"Zoom out": "Уменьшить"
+	"Zoom out": "Уменьшить",
+	"Applied": "Применено",
+	"Last request": "Последний запрос",
+	"Active requests": "Активных запросов",
+	"Auto unload": "Автовыгрузка",
+	"Inference parameters": "Параметры генерации",
+	"Model loading": "Загрузка модели",
+	"Unset parameters use runtime defaults. A dash means the runtime has not reported a value.": "Не заданные параметры берутся из настроек рантайма. Прочерк означает, что рантайм не сообщил значение.",
+	"Load settings are shared by all sessions. Apply reloads the model when it is loaded.": "Настройки загрузки общие для всех сессий. Применение перезагрузит уже загруженную модель."
 }

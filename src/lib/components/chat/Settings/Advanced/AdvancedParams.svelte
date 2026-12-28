@@ -1,5 +1,6 @@
 <script lang="ts">
 	import UserSettingRow from '../UserSettingRow.svelte';
+	import ParameterControl from '../../Controls/ParameterControl.svelte';
 	import Switch from '$lib/components/common/Switch.svelte';
 	import Tooltip from '$lib/components/common/Tooltip.svelte';
 	import XMark from '$lib/components/icons/XMark.svelte';
@@ -21,6 +22,7 @@
 	export let layout: 'stack' | 'grid' = 'stack';
 
 	export let params: any = {};
+	export let managed = false;
 	$: if (params) {
 		onChange(params);
 	}
@@ -42,7 +44,16 @@
 		adminOnly?: boolean;
 	};
 
-	// Model parameters. Only the ones that are set are listed; the rest are offered by Add parameter.
+	const primaryKeys = new Set([
+		'temperature',
+		'max_tokens',
+		'top_k',
+		'top_p',
+		'frequency_penalty',
+		'presence_penalty',
+		'repeat_penalty'
+	]);
+	// Common generation controls stay visible even when inherited from the runtime.
 	let modelParams: ModelParam[] = [];
 	$: modelParams = [
 		{
@@ -401,10 +412,21 @@
 
 	const pickerId = `params-${Math.random().toString(36).slice(2)}`;
 
-	$: available = modelParams.filter((param) => admin || !param.adminOnly);
-	$: setParams = available.filter((param) => (params?.[param.key] ?? null) !== null);
+	$: available = modelParams.filter(
+		(param) =>
+			(admin || !param.adminOnly) &&
+			(!managed || ['seed', 'stop', 'logit_bias'].includes(param.key))
+	);
+	$: primaryParams = managed ? [] : available.filter((param) => primaryKeys.has(param.key));
+	$: setParams = available.filter(
+		(param) => !primaryKeys.has(param.key) && (params?.[param.key] ?? null) !== null
+	);
 	$: customParams = custom && admin ? Object.keys(params?.custom_params ?? {}) : [];
-	$: used = new Set([...setParams.map((param) => param.key), ...customParams]);
+	$: used = new Set([
+		...setParams.map((param) => param.key),
+		...primaryParams.map((param) => param.key),
+		...customParams
+	]);
 	$: nameOptions = [
 		...available
 			.filter((param) => !used.has(param.key))
@@ -436,7 +458,7 @@
 	// Reject a fraction in a step="1" field instead of keeping or rounding it ("32.767" is usually 32767).
 	const setNumber = (key: string, event: Event) => {
 		const input = event.currentTarget as HTMLInputElement;
-		if (input.value === '' || input.validity.stepMismatch || input.validity.badInput) {
+		if (input.value === '' || !input.validity.valid || !Number.isFinite(input.valueAsNumber)) {
 			input.value = `${params[key] ?? ''}`;
 			return;
 		}
@@ -697,6 +719,21 @@
 	</div>
 
 	<!-- Model parameters that are set. Custom resets to Default, which removes the row. -->
+	{#each primaryParams as param (param.key)}
+		<ParameterControl
+			spec={{
+				label: param.label,
+				description: param.tip,
+				kind: 'number',
+				min: param.key === 'max_tokens' ? 1 : param.min,
+				max: param.max,
+				step: param.step === 'any' ? 0.01 : param.rangeStep,
+				initial: Number(param.initial)
+			}}
+			value={params[param.key]}
+			onChange={(value) => setParam(param.key, value)}
+		/>
+	{/each}
 	{#each setParams as param (param.key)}
 		<div>
 			{@render removableRow(labelOf(param), param.tip, false, () => setParam(param.key, null))}
@@ -730,6 +767,18 @@
 						autocomplete="off"
 					/>
 				</div>
+			{:else if param.suggestions && ['reasoning_effort', 'think'].includes(param.key)}
+				<select
+					class={inputClass}
+					aria-label={labelOf(param)}
+					value={String(params[param.key])}
+					on:change={(event) => setParam(param.key, toValue(param.key, event.currentTarget.value))}
+				>
+					{#if !param.suggestions.includes(String(params[param.key]))}
+						<option value={String(params[param.key])}>{String(params[param.key])}</option>
+					{/if}
+					{#each param.suggestions as option}<option value={option}>{option}</option>{/each}
+				</select>
 			{:else if param.suggestions}
 				<div
 					class="flex mt-0.5 text-sm"
