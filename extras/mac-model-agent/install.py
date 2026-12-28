@@ -69,7 +69,7 @@ def main():
         else {
             'token': secrets.token_urlsafe(32),
             'state_file': str(target / 'state.json'),
-            'context_limit': 8192,
+            'context_limit': None,
             'idle_seconds': 300,
             'lease_seconds': 90,
         }

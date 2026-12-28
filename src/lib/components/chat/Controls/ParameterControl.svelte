@@ -54,17 +54,19 @@
 		/>
 	{:else}
 		<div class="flex items-center gap-3">
-			<input
-				type="range"
-				min={spec.min}
-				max={spec.max}
-				step={spec.step ?? 1}
-				value={Number(displayed ?? spec.initial ?? spec.min)}
-				disabled={disabled || !enabled}
-				aria-label={spec.label}
-				on:input={changeNumber}
-				class="min-w-0 flex-1 accent-base-700 disabled:opacity-40"
-			/>
+			{#if typeof spec.max === 'number'}
+				<input
+					type="range"
+					min={spec.min}
+					max={spec.max}
+					step={spec.step ?? 1}
+					value={Number(displayed ?? spec.initial ?? spec.min)}
+					disabled={disabled || !enabled}
+					aria-label={spec.label}
+					on:input={changeNumber}
+					class="min-w-0 flex-1 accent-base-700 disabled:opacity-40"
+				/>
+			{/if}
 			<input
 				type="number"
 				min={spec.min}

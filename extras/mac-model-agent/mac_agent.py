@@ -35,7 +35,7 @@ class Settings(BaseModel):
     runtime_token: str = ''
     idle_seconds: int = Field(default=300, ge=0)
     lease_seconds: int = Field(default=90, ge=30, le=600)
-    context_limit: int = Field(default=8192, ge=512)
+    context_limit: int | None = Field(default=None, ge=1)
     state_file: str
 
 
@@ -47,22 +47,31 @@ class ModelRequest(BaseModel):
 
 
 def number(label, minimum, maximum, step=1, initial=None):
-    return dict(label=label, kind='number', min=minimum, max=maximum, step=step, initial=initial)
+    result = dict(label=label, kind='number', min=minimum, step=step)
+    if maximum is not None:
+        result['max'] = maximum
+    if initial is not None:
+        result['initial'] = initial
+    return result
 
 
-def schema(model, context_limit):
-    # These are explicit adapter limits, not purported model-recommended values.
-    maximum = min(model.get('max_context_length') or context_limit, context_limit)
+def schema(model, context_limit=None):
+    maximum = model.get('max_context_length')
+    if context_limit is not None:
+        maximum = min(maximum, context_limit) if maximum is not None else context_limit
+    # Context bounds come from the model. A separate policy cap is opt-in.
+    instances = model.get('loaded_instances', [])
+    current_context = instances[0].get('config', {}).get('context_length') if instances else None
     inference = {
         'temperature': number('Temperature', 0, 2, 0.01, 0.8),
         'top_p': number('Top P', 0, 1, 0.01, 0.95),
         'top_k': number('Top K', 0, 1000, 1, 40),
-        'max_tokens': number('Maximum response tokens', 1, maximum, 1, min(1024, maximum)),
+        'max_tokens': number('Maximum response tokens', 1, maximum, 1, min(1024, maximum) if maximum else 1024),
         'repeat_penalty': number('Repetition penalty', 0, 2, 0.01, 1.1),
         'presence_penalty': number('Presence penalty', -2, 2, 0.01, 0),
         'frequency_penalty': number('Frequency penalty', -2, 2, 0.01, 0),
     }
-    load = {'context_length': number('Context length', 512, maximum, 1, min(4096, maximum))}
+    load = {'context_length': number('Context length', 1, maximum, 1, current_context or maximum)}
     if model.get('format') == 'gguf':
         load.update(
             {
@@ -84,8 +93,9 @@ def validate_values(values, fields):
         else:
             valid = (
                 type(value) in (float, int)
-                and math.isfinite(value)
-                and spec['min'] <= value <= spec['max']
+                and (type(value) is int or math.isfinite(value))
+                and spec['min'] <= value
+                and (spec.get('max') is None or value <= spec['max'])
                 and (spec['step'] != 1 or value == int(value))
             )
         if not valid:
@@ -227,10 +237,11 @@ class Manager:
                 catalog[other]['loaded_instances'] = []
         if any(item.get('loaded_instances') and item['key'] != key for item in catalog.values()):
             raise HTTPException(409, 'Another LLM is loaded outside this agent; unload it first')
-        config = {
-            'context_length': min(4096, self.settings.context_limit, model.get('max_context_length') or 4096),
-            **self.desired.get(key, {}),
-        }
+        config = dict(self.desired.get(key, {}))
+        if self.settings.context_limit is not None and 'context_length' not in config:
+            config['context_length'] = min(
+                self.settings.context_limit, model.get('max_context_length') or self.settings.context_limit
+            )
         validate_values(config, schema(model, self.settings.context_limit)['load'])
         result = await self.api('/api/v1/models/load', {'model': key, **config, 'echo_load_config': True})
         self.owned[key] = result['instance_id']

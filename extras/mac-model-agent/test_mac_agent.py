@@ -268,7 +268,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_bounds_and_types_are_validated(self):
         for config in (
-            {'context_length': 16384},
+            {'context_length': 32769},
             {'context_length': 512.5},
             {'context_length': True},
             {'flash_attention': 'yes'},
@@ -279,6 +279,37 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             with self.assertRaises(HTTPException):
                 validate_values({'temperature': value}, schema(self.runtime.models[0], 8192)['inference'])
         self.assertEqual((await self.generate(temperature=3)).status_code, 422)
+
+    async def test_context_is_not_overridden_when_unset(self):
+        self.assertIsNone(self.settings.context_limit)
+        await self.generate()
+        load = next(body for path, body in self.runtime.calls if path == '/api/v1/models/load')
+        self.assertNotIn('context_length', load)
+
+    async def test_large_context_follows_model_metadata(self):
+        self.runtime.models[0]['max_context_length'] = 131072
+        for context in (20000, 100000):
+            response = await self.call('configure', config={'context_length': context})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()['schema']['load']['context_length']['max'], 131072)
+        await self.generate()
+        load = next(body for path, body in self.runtime.calls if path == '/api/v1/models/load')
+        self.assertEqual(load['context_length'], 100000)
+
+    async def test_context_policy_is_opt_in(self):
+        self.settings.context_limit = 8192
+        response = await self.call('configure', config={'context_length': 20000})
+        self.assertEqual(response.status_code, 422)
+        await self.generate()
+        load = next(body for path, body in self.runtime.calls if path == '/api/v1/models/load')
+        self.assertEqual(load['context_length'], 8192)
+
+    async def test_unknown_context_maximum_does_not_invent_a_cap(self):
+        self.runtime.models[0]['max_context_length'] = None
+        response = await self.call('status')
+        self.assertNotIn('max', response.json()['schema']['load']['context_length'])
+        response = await self.call('configure', config={'context_length': 100000})
+        self.assertEqual(response.status_code, 200)
 
 
 class InstallerTests(unittest.TestCase):
