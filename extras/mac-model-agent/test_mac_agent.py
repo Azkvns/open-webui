@@ -14,7 +14,7 @@ from unittest.mock import patch
 import httpx
 import install as installer
 from fastapi import HTTPException
-from mac_agent import Manager, Settings, create_app, schema, validate_values
+from mac_agent import Manager, Settings, create_app, gpu_setting, schema, validate_values
 
 
 class Runtime:
@@ -63,6 +63,55 @@ class Runtime:
         return httpx.Response(404)
 
 
+class FakeSDK:
+    def __init__(self, runtime):
+        self.runtime = runtime
+        self.inference = {'temperature': 0.37, 'top_p': 0.83, 'top_k': 17, 'max_tokens': -1, 'reasoning_effort': False}
+        self.error = False
+        self.loads = []
+
+    async def load(self, key, config, baseline):
+        self.loads.append((key, dict(config), dict(baseline)))
+        names = {
+            'contextLength': 'context_length',
+            'evalBatchSize': 'eval_batch_size',
+            'flashAttention': 'flash_attention',
+            'offloadKVCacheToGpu': 'offload_kv_cache_to_gpu',
+        }
+        effective = {target: baseline[source] for source, target in names.items() if source in baseline}
+        effective.update(config)
+        response = await self.runtime.handle(
+            httpx.Request('POST', 'http://runtime/api/v1/models/load', json={'model': key, **effective})
+        )
+        return response.json()
+
+    async def inspect(self, instance):
+        if self.error:
+            raise HTTPException(503, 'SDK is unavailable')
+        for model in self.runtime.models:
+            for item in model['loaded_instances']:
+                if item['id'] == instance:
+                    config = item['config']
+                    names = {
+                        'context_length': 'contextLength',
+                        'eval_batch_size': 'evalBatchSize',
+                        'flash_attention': 'flashAttention',
+                        'offload_kv_cache_to_gpu': 'offloadKVCacheToGpu',
+                    }
+                    load = {target: config[source] for source, target in names.items() if source in config}
+                    if 'gpu_layers' in config:
+                        load['llamaCppArgumentsOverride'] = {
+                            'enabled': True,
+                            'overrideParameters': [{'key': '--n-gpu-layers', 'value': str(config['gpu_layers'])}],
+                        }
+                    return {
+                        'inference': dict(self.inference),
+                        'load_config': load,
+                        'model_info': {'path': model['key'] + '.gguf'},
+                    }
+        raise HTTPException(404, 'Model is not loaded')
+
+
 class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.directory = tempfile.TemporaryDirectory()
@@ -72,7 +121,8 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
             token='a' * 40, lms='/not-needed', idle_seconds=30, state_file=str(Path(self.directory.name) / 'state.json')
         )
         self.upstream = httpx.AsyncClient(base_url='http://runtime', transport=httpx.MockTransport(self.runtime.handle))
-        self.manager = Manager(self.settings, self.upstream, lambda: self.now)
+        self.sdk = FakeSDK(self.runtime)
+        self.manager = Manager(self.settings, self.upstream, lambda: self.now, sdk=self.sdk)
         self.client = httpx.AsyncClient(
             base_url='http://agent',
             transport=httpx.ASGITransport(app=create_app(self.settings, self.manager)),
@@ -82,6 +132,7 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
         await self.upstream.aclose()
+        await self.manager.control_client.aclose()
         self.directory.cleanup()
 
     async def call(self, operation, **kwargs):
@@ -311,6 +362,104 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         response = await self.call('configure', config={'context_length': 100000})
         self.assertEqual(response.status_code, 200)
 
+    async def test_prepare_reads_current_runtime_values_not_last_request(self):
+        self.manager.last_inference['gguf'] = {'temperature': 1.7}
+        response = await self.call('prepare')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['inference']['temperature'], 0.37)
+        self.assertIs(response.json()['inference']['reasoning_effort'], False)
+        self.assertEqual(response.json()['inference']['max_tokens'], -1)
+        self.assertEqual(self.runtime.counter, 1)
+        self.sdk.inference['temperature'] = 0.51
+        self.assertEqual((await self.call('status')).json()['inference']['temperature'], 0.51)
+        self.assertEqual(self.runtime.counter, 1)
+
+    async def test_prepare_reads_an_externally_loaded_model_without_reloading(self):
+        self.runtime.models[0]['loaded_instances'] = [dict(id='external', config={'context_length': 20000})]
+        response = await self.call('prepare')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()['runtime_load']['context_length'], 20000)
+        self.assertEqual(self.runtime.counter, 0)
+        self.assertFalse(self.manager.owned)
+
+    async def test_sdk_failure_is_reported_without_fake_current_values(self):
+        self.sdk.error = True
+        response = await self.call('prepare')
+        self.assertEqual(response.json()['inference'], {})
+        self.assertIn('SDK', response.json()['settings_error'])
+
+    async def test_reasoning_off_and_on_are_forwarded_as_explicit_parameters(self):
+        self.runtime.models[0]['capabilities'] = {
+            'reasoning': {'allowed_options': ['off', 'high', 'on'], 'default': 'high'}
+        }
+        for value in ('none', 'high'):
+            response = await self.generate(reasoning_effort=value)
+            self.assertEqual(response.status_code, 200)
+            forwarded = [body for path, body in self.runtime.calls if path == '/v1/chat/completions'][-1]
+            self.assertEqual(forwarded['reasoning_effort'], value)
+        self.assertEqual((await self.generate(reasoning_effort='invalid')).status_code, 422)
+        fields = (await self.call('status')).json()['schema']['inference']['reasoning_effort']
+        self.assertFalse(fields['disabled'])
+        self.assertEqual(fields['off_value'], 'none')
+        self.assertEqual(fields['on_value'], 'high')
+
+    async def test_reasoning_on_off_model_uses_openai_binary_aliases(self):
+        self.runtime.models[0]['capabilities'] = {'reasoning': {'allowed_options': ['off', 'on'], 'default': 'on'}}
+        response = await self.generate(reasoning_effort='on')
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            [body for path, body in self.runtime.calls if path == '/v1/chat/completions'][-1]['reasoning_effort'],
+            'medium',
+        )
+
+    async def test_reasoning_cannot_claim_off_when_model_does_not_support_it(self):
+        self.runtime.models[0]['capabilities'] = {'reasoning': {'allowed_options': ['high'], 'default': 'high'}}
+        fields = (await self.call('status')).json()['schema']['inference']['reasoning_effort']
+        self.assertTrue(fields['disabled'])
+        self.assertEqual((await self.generate(reasoning_effort='none')).status_code, 422)
+
+    async def test_exact_gpu_layers_are_saved_applied_and_read_back(self):
+        await self.call('prepare')
+        response = await self.call('configure', config={'gpu_layers': 21, 'context_length': 20000})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.sdk.loads[-1][1]['gpu_layers'], 21)
+        self.assertEqual(response.json()['runtime_load']['gpu_layers'], 21)
+        self.assertNotIn('gpu_layers', schema(self.runtime.models[1])['load'])
+
+    async def test_gpu_layer_readback_handles_ratios_and_external_argument_values(self):
+        self.assertEqual(gpu_setting({'gpu': {'ratio': 0.75}}, 33), 25)
+        self.assertEqual(gpu_setting({'gpu': {'ratio': 'off'}}, None), 0)
+        self.assertIsNone(gpu_setting({'gpu': {'ratio': 'auto'}}, 33))
+        for value, expected in [('all', 33), ('-1', 33), ('0', 0), ('auto', None)]:
+            load = {'llamaCppArgumentsOverride': {
+                'enabled': True, 'overrideParameters': [{'key': '-ngl', 'value': value}]
+            }}
+            self.assertEqual(gpu_setting(load, 33), expected)
+
+    async def test_docker_starts_llmster_through_launcher_and_retries_runtime(self):
+        self.settings.start_runtime = False
+        self.settings.launcher_url = 'http://launcher'
+        started = False
+        starts = []
+        original = self.runtime.handle
+
+        async def handler(request):
+            if not started:
+                raise httpx.ConnectError('offline', request=request)
+            return await original(request)
+
+        async def control(request):
+            nonlocal started
+            starts.append(request.url.path)
+            started = True
+            return httpx.Response(200, json={'started': True})
+
+        self.upstream._transport = httpx.MockTransport(handler)
+        self.manager.control_client._transport = httpx.MockTransport(control)
+        responses = await asyncio.gather(self.client.get('/v1/models'), self.client.get('/v1/models'))
+        self.assertTrue(all(item.status_code == 200 for item in responses))
+        self.assertEqual(starts, ['/start'])
+
 
 class InstallerTests(unittest.TestCase):
     def test_docker_config_preserves_token_and_uses_host_file_ownership(self):
@@ -318,7 +467,7 @@ class InstallerTests(unittest.TestCase):
             root = Path(directory)
             script = root / 'configure-docker.py'
             shutil.copyfile(Path(__file__).with_name('configure-docker.py'), script)
-            with patch('sys.argv', [str(script)]), redirect_stdout(io.StringIO()) as output:
+            with patch('sys.argv', [str(script), '--no-launcher']), redirect_stdout(io.StringIO()) as output:
                 runpy.run_path(str(script), run_name='__main__')
                 path = root / 'docker-config/config.json'
                 config = json.loads(path.read_text())

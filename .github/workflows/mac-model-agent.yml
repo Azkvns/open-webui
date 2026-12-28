@@ -24,12 +24,17 @@ jobs:
       - run: python -m pip install -r extras/mac-model-agent/requirements.txt
       - run: python -m unittest discover -s extras/mac-model-agent -v
       - run: python extras/mac-model-agent/install.py --help
+      - uses: actions/setup-node@v5.0.0
+        with:
+          node-version: '22'
+      - run: npm ci --ignore-scripts --prefix extras/mac-model-agent
+      - run: npm test --prefix extras/mac-model-agent
 
   container:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5.1.0
-      - run: python3 extras/mac-model-agent/configure-docker.py
+      - run: python3 extras/mac-model-agent/configure-docker.py --no-launcher
       - run: docker compose -f extras/mac-model-agent/compose.yaml up -d --build
       - name: Check authentication and unavailable native host
         run: |

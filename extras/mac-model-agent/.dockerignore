@@ -1,3 +1,8 @@
 *
 !requirements.txt
 !mac_agent.py
+!runtime_sdk.py
+!host_launcher.py
+!sdk_bridge.mjs
+!package.json
+!package-lock.json

@@ -10,7 +10,21 @@ from pathlib import Path
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--runtime-url', default='http://host.docker.internal:1234')
+    parser.add_argument('--launcher-url', default='http://host.docker.internal:1236')
+    parser.add_argument(
+        '--launcher-config',
+        type=Path,
+        default=Path.home() / 'Library/Application Support/OpenWebUIModelAgent/launcher.json',
+    )
+    parser.add_argument(
+        '--no-launcher', action='store_true', help='Connect to an already-running runtime without on-demand startup'
+    )
     args = parser.parse_args()
+    launcher = None
+    if not args.no_launcher:
+        if not args.launcher_config.is_file():
+            parser.error('Install the native launcher first: python3 install.py --launcher --bind 0.0.0.0')
+        launcher = json.loads(args.launcher_config.read_text())
     root = Path(__file__).resolve().parent
     directory = root / 'docker-config'
     directory.mkdir(exist_ok=True, mode=0o700)
@@ -25,6 +39,8 @@ def main():
             'bind': '0.0.0.0',
             'port': 1235,
             'state_file': '/data/state.json',
+            'launcher_url': None if args.no_launcher else args.launcher_url,
+            'launcher_token': '' if args.no_launcher else launcher['token'],
         }
     )
     fd = os.open(path, os.O_CREAT | os.O_TRUNC | os.O_WRONLY, 0o600)
@@ -38,7 +54,7 @@ def main():
         'Copy token into the WebUI API key field. '
         'If llmster uses API authentication, add its token as runtime_token in this file.'
     )
-    print('Run docker compose up -d --build from this directory. llmster must be running natively on the Mac.')
+    print('Run docker compose up -d --build from this directory. The native launcher starts llmster on demand.')
 
 
 if __name__ == '__main__':

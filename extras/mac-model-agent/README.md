@@ -1,6 +1,6 @@
 # Local model service for macOS
 
-Open WebUI stays on the home Linux server. The Mac runs a small authenticated gateway on port 1235, either in Docker or as a native service. The WebUI backend connects to the Mac over the LAN as an OpenAI-compatible provider; phones and browsers connect only to WebUI. **llmster always runs natively on macOS** to retain access to Metal. Models load on the first generation, not on model-list refreshes.
+Open WebUI stays on the home Linux server. The Mac runs a small authenticated gateway on port 1235, either in Docker or as a native service. The WebUI backend connects to the Mac over the LAN as an OpenAI-compatible provider; phones and browsers connect only to WebUI. **llmster always runs natively on macOS** to retain access to Metal. Model-list refreshes do not load model weights. A generation request loads the selected model; opening its settings also prepares it so the actual inference configuration can be read.
 
 llmster is LM Studio's standalone runtime, without the desktop app. It can serve the existing GGUF models and MLX models supported by its installed engines. No format conversion is performed by this service.
 
@@ -8,20 +8,26 @@ llmster is LM Studio's standalone runtime, without the desktop app. It can serve
 
 Run the Docker container on the Mac, alongside the native llmster process. Docker contains only the Python gateway, its configuration and its ownership/session state. It contains neither model files nor the inference engine, and needs no GPU passthrough or Docker socket.
 
-Requirements: Docker Desktop on the Mac, Python 3.11+ for the setup scripts, and standalone llmster installed using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download/import the models first. From this checkout on the Mac:
+Requirements: Docker Desktop on the Mac, Python 3.9+ for the native launcher/setup scripts, and standalone llmster installed using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download/import the models first. From this checkout on the Mac:
 
 ```sh
-python3 extras/mac-model-agent/install.py --runtime-only --bind 0.0.0.0
+python3 extras/mac-model-agent/install.py --launcher --bind 0.0.0.0
 cd extras/mac-model-agent
 python3 configure-docker.py
 docker compose up -d --build
 ```
 
-The first command installs **only llmster startup** as a native user LaunchAgent. It does not install a native gateway or a Python environment on the Mac. It starts `lms daemon up` followed by the native HTTP server, and repeats this at login. Binding to `0.0.0.0` makes the native API reachable through Docker Desktop's `host.docker.internal`; enable LM Studio API authentication and put that separate token in `docker-config/config.json` as `runtime_token` when using a LAN bind. If llmster already starts and serves automatically, skip the first command.
+The first command installs a small **native launcher** under `launchd`. It uses only Python's standard library and does not start llmster at login. When the container receives a request and finds the native API offline, it sends an authenticated `/start` request to this launcher. The launcher runs only the configured `lms daemon up` and `lms server start` commands; request bodies cannot supply shell commands. The container then waits for the real native API before proceeding.
+
+The setup script automatically reads the private launcher token from `~/Library/Application Support/OpenWebUIModelAgent/launcher.json`; the launcher uses port 1236 by default. `--launcher-url` and `--launcher-config` support a different address/configuration file. The native API uses port 1234. If LM Studio API authentication is enabled, put its separate token in the container configuration as `runtime_token`. The launcher token and runtime token are independent.
+
+The launcher also reads GGUF metadata from the configured model directory to determine the layer count; it does not read tensor weights or copy model files into Docker. If LM Studio stores models outside `~/.lmstudio/models`, pass `--models-dir /actual/model/directory` when installing the launcher.
 
 The setup script creates a private `docker-config/config.json`, a writable `docker-state` directory, and a `.env` containing only the local UID/GID so the non-root container can access its bind mounts. Copy `token` from that JSON to the API key of WebUI's server-managed connection at `http://YOUR_MAC_LAN_IP:1235/v1`. The files are ignored by Git and excluded from the Docker build context. Re-running setup preserves the gateway token and existing runtime token.
 
-The container uses `runtime_url=http://host.docker.internal:1234` and `start_runtime=false`. It loads, reloads and unloads models using llmster's native API, preserving Metal/MLX execution on the Mac. **The container cannot start a stopped macOS process**: the lightweight native llmster server remains available, while model weights are loaded only when needed. If the Mac or llmster is unavailable, the gateway returns 503 and retries access on the next request.
+The container uses `runtime_url=http://host.docker.internal:1234`, `launcher_url=http://host.docker.internal:1236` and `start_runtime=false` (the container never tries to execute a macOS binary). It starts llmster through the launcher and loads/reloads/unloads models through the native API and the official JS SDK. Inference and Metal/MLX execution remain on the Mac. A stopped native HTTP server is restarted on the next request. The Mac itself must be awake and reachable.
+
+For an intentionally prestarted runtime without the launcher, `configure-docker.py --no-launcher` retains the API-only mode. The normal Docker setup uses on-demand startup. If an earlier version installed `--runtime-only`, uninstall that old LaunchAgent with `install.py --runtime-only --uninstall` to avoid starting llmster eagerly at login.
 
 If the native HTTP server listens on another port, pass `--runtime-url http://host.docker.internal:PORT` to the setup script. After editing configuration, restart with `docker compose restart`. Do not run both the native gateway and the container on the same port. Enable Docker Desktop startup at login if the container should recover automatically after a Mac reboot.
 
@@ -33,11 +39,11 @@ docker compose down
 docker compose up -d --build
 ```
 
-`docker compose down` preserves the bind-mounted settings and ownership state. To remove the optional native llmster startup entry, use `python3 extras/mac-model-agent/install.py --runtime-only --uninstall` from the repository root. This removes its LaunchAgent but does not force-stop the shared llmster runtime.
+`docker compose down` preserves the bind-mounted settings and ownership state. To remove the native launcher, use `python3 extras/mac-model-agent/install.py --launcher --uninstall` from the repository root. This removes its LaunchAgent but does not force-stop the shared llmster runtime.
 
 ## Native gateway alternative
 
-Requirements: macOS, Python 3.11 or newer, and the standalone `lms`/llmster installation. Install llmster using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download or import the models using LM Studio or `lms` first; this service does not download arbitrary models from browser requests.
+Requirements: macOS, Python 3.11 or newer, Node.js 22+ with npm, and the standalone `lms`/llmster installation. Install llmster using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download or import the models using LM Studio or `lms` first; this service does not download arbitrary models from browser requests.
 
 From this repository on the Mac:
 
@@ -85,13 +91,17 @@ The frontend heartbeat interval is fixed at 25 seconds; keep `lease_seconds` abo
 The adapter explicitly declares the controls it supports. It does not infer a universal schema from `/v1/models`. Sampling ranges are adapter/UI policies. Context bounds use reported model metadata and an optional administrator-configured ceiling; the service applies no additional context cap by default.
 
 - Generation: temperature, Top P, Top K, response token limit, repetition, presence and frequency penalties.
-- GGUF loading: context, evaluation batch, Flash Attention, GPU KV cache.
+- Reasoning: a direct on/off switch. The model's reported `capabilities.reasoning` determines whether both modes are supported. OpenAI requests use `none` for off and the model's declared enabled default for on; binary `on` is mapped to the OpenAI transport alias `medium`. Models without an off mode do not get a falsely functional off switch. This controls the inference request, not just visibility of reasoning text.
+- GGUF loading: context, **GPU layers**, evaluation batch, Flash Attention, GPU KV cache.
 - MLX loading: context. GGUF-only flags are not sent to the MLX engine.
+- KV quantization is not exposed or changed. Reloading preserves independent settings read from the current load configuration, including existing KV settings.
 - Exact seed, stop strings and logit bias remain available through Advanced Params.
 
-Disabled overrides are omitted, so runtime defaults continue to apply. A dash means no value was reported; the UI does not pretend the suggested slider initial value is a known default. Load values come from the runtime's actual instance configuration. “Last request” shows the most recently forwarded explicit sampling settings, not hidden runtime defaults or a promise of reproducibility. Unsupported engine controls are not advertised. GPU layer allocation, KV quantization, Min P and reasoning presets are not exposed by this first REST adapter; a future SDK adapter can add them with verified engine support.
+Opening the Mac settings panel explicitly prepares the selected model and queries the official `@lmstudio/sdk` methods `getBasePredictionConfig()` and `getLoadConfig()`. The UI displays current runtime values in the controls, including zero/false, instead of using the last request as the source. User overrides remain separate and are not overwritten by background refreshes. An unavailable SDK is reported as an error; missing fields remain unknown. Server-reported disabled samplers are represented by their neutral value (e.g. repeat penalty 1); unlimited response length is -1. SDK fallback guesses for absent server fields are not displayed.
 
-Configuration/ownership state is stored in `~/Library/Application Support/OpenWebUIModelAgent/state.json`. Agent logs are in its `logs` subdirectory. Prompts and API tokens are not logged by this gateway. The Mac must be awake and reachable over the LAN; starting an HTTP service cannot wake a sleeping Mac.
+GPU layers use an exact `--n-gpu-layers` override through the SDK's `llamaCppArgumentsOverride` load setting. The UI maximum comes from GGUF transformer blocks plus the output layer, matching llama.cpp offload counting. Existing GPU settings expressed as a ratio are displayed as a layer count using that metadata; if the count is unavailable, the UI leaves it unknown and offers numeric input instead of inventing a maximum. An older runtime that cannot supply base prediction configuration or accept argument overrides must be updated to a version compatible with SDK 2.1.0.
+
+Configuration/ownership state is stored in `~/Library/Application Support/OpenWebUIModelAgent/state.json`. Native launcher logs are in its `logs` subdirectory; container logs are available through `docker compose logs`. Prompts and API tokens are not logged by this gateway. The Mac must be awake and reachable over the LAN; starting an HTTP service cannot wake a sleeping Mac.
 
 ## Remove or update
 
@@ -108,6 +118,8 @@ Uninstall stops/removes the LaunchAgent and preserves its private configuration.
 ```sh
 python3 -m pip install -r extras/mac-model-agent/requirements.txt
 python3 -m unittest discover -s extras/mac-model-agent -v
+npm ci --prefix extras/mac-model-agent --ignore-scripts
+npm test --prefix extras/mac-model-agent
 ```
 
 Tests use an in-process fake native v1 API and do not download models. Real inference speed, GPU compatibility, memory usage, LaunchAgent startup and Mac sleep/wake require validation on the target Mac. Run one worker only.
