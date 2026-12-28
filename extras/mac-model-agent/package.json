@@ -1,0 +1,11 @@
+{
+	"name": "openwebui-local-model-sdk",
+	"private": true,
+	"type": "module",
+	"scripts": {
+		"test": "node --test test_sdk_bridge.mjs"
+	},
+	"dependencies": {
+		"@lmstudio/sdk": "2.1.0"
+	}
+}

@@ -275,6 +275,7 @@ async def get_all_models(request, refresh: bool = False, user: UserModel = None)
                 **({'pipe': pipe} if pipe is not None else {}),
                 **({'provider': base_model.get('provider')} if base_model and base_model.get('provider') else {}),
                 **({'loaded': base_model.get('loaded')} if base_model and base_model.get('loaded') is not None else {}),
+                **({'mac_agent': True} if base_model and base_model.get('mac_agent') else {}),
             }
 
             info = custom_model.model_dump(exclude={'meta': {'profile_image_url'}})

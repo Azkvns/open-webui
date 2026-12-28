@@ -1,20 +1,27 @@
 <script lang="ts">
 	import { createEventDispatcher, getContext } from 'svelte';
+	import type { Writable } from 'svelte/store';
+	import type { i18n as I18n } from 'i18next';
 	const dispatch = createEventDispatcher();
-	const i18n = getContext('i18n');
+	const i18n = getContext<Writable<I18n>>('i18n');
 
 	import XMark from '$lib/components/icons/XMark.svelte';
 	import AdvancedParams from '../Settings/Advanced/AdvancedParams.svelte';
+	import LocalRuntimePanel from './LocalRuntimePanel.svelte';
+	import { managedModelIds } from '$lib/apis/localRuntime';
+	import { getChatContext } from '$lib/components/chat/context';
+	const { models: catalog } = getChatContext();
 	import Valves from '$lib/components/chat/Controls/Valves.svelte';
 	import FileItem from '$lib/components/common/FileItem.svelte';
 	import Collapsible from '$lib/components/common/Collapsible.svelte';
 
 	import { config, user, settings } from '$lib/stores';
-	export let models = [];
-	export let chatFiles = [];
+	export let models: string[] = [];
+	export let chatFiles: any[] = [];
 	export let params: Record<string, any> = {};
 	export let onParamChange: (key: string, value: unknown) => void = () => {};
 	export let embed = false;
+	$: localModels = managedModelIds(models, $catalog ?? []);
 
 	// Persist collapsible section open/close state
 	const getOpen = (key: string, fallback = true): boolean => {
@@ -144,7 +151,11 @@
 						slot="content"
 					>
 						<div class="[&>div]:space-y-0 [&>div>div]:py-0">
+							{#each localModels as model (model)}
+								<LocalRuntimePanel {model} bind:params {onParamChange} />
+							{/each}
 							<AdvancedParams
+								managed={localModels.length > 0}
 								admin={$user?.role === 'admin'}
 								custom={true}
 								bind:params
