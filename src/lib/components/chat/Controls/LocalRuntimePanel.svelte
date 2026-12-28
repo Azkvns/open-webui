@@ -12,6 +12,8 @@
 		repeat_penalty: $i18n.t('settings.personal.general.parameters.repeatPenalty.label'),
 		presence_penalty: $i18n.t('settings.personal.general.parameters.presencePenalty.label'),
 		frequency_penalty: $i18n.t('settings.personal.general.parameters.frequencyPenalty.label'),
+		reasoning_effort: $i18n.t('settings.personal.general.parameters.think.label'),
+		gpu_layers: $i18n.t('settings.personal.general.parameters.numGpu.label'),
 		context_length: $i18n.t('settings.personal.general.parameters.numCtx.label'),
 		eval_batch_size: $i18n.t('settings.personal.general.parameters.numBatch.label')
 	} as Record<string, string>;
@@ -23,31 +25,34 @@
 	let draft: Record<string, number | boolean> = {};
 	let initialized = false;
 	let busy = false;
+	let preparing = false;
 	let error = '';
 	let polling = false;
 	let destroyed = false;
 	$: instance =
 		status?.instances.find((item) => item.id === status?.managed_instance) ?? status?.instances[0];
-	const refresh = async () => {
+	const refresh = async (prepare = false) => {
 		if (polling || destroyed) return;
 		polling = true;
+		preparing = prepare;
 		try {
-			status = await localRuntime('status', model);
+			status = await localRuntime(prepare ? 'prepare' : 'status', model);
 			onSchema(Object.keys(status!.schema.inference));
 			if (!initialized) {
 				draft = { ...status!.desired };
 				initialized = true;
 			}
-			error = '';
+			error = status!.settings_error ?? '';
 		} catch (reason) {
 			error = String(reason);
 		} finally {
 			polling = false;
+			preparing = false;
 		}
 	};
 	onMount(() => {
-		void refresh();
-		const timer = setInterval(refresh, 10000);
+		void refresh(true);
+		const timer = setInterval(() => refresh(), 10000);
 		return () => {
 			destroyed = true;
 			clearInterval(timer);
@@ -55,9 +60,20 @@
 		};
 	});
 	const setInference = (key: string, value: number | boolean | null) => {
-		params = { ...params, [key]: value };
-		onParamChange(key, value);
+		const spec = status?.schema.inference[key];
+		const stored =
+			key === 'reasoning_effort' && typeof value === 'boolean'
+				? value
+					? spec?.on_value
+					: spec?.off_value
+				: value;
+		params = { ...params, [key]: stored };
+		onParamChange(key, stored);
 	};
+	const displayedParam = (key: string) =>
+		key === 'reasoning_effort' && typeof params[key] === 'string'
+			? !['none', 'off'].includes(params[key])
+			: params[key];
 	const apply = async () => {
 		busy = true;
 		try {
@@ -75,7 +91,7 @@
 	<div class="flex flex-wrap justify-between gap-2">
 		<span class="font-medium">Mac · {status?.format?.toUpperCase() ?? 'llmster'}</span>
 		<span
-			>{busy
+			>{busy || preparing
 				? $i18n.t('Loading...')
 				: status?.instances.length
 					? $i18n.t('Loaded')
@@ -98,10 +114,9 @@
 			{#each Object.entries(status.schema.inference) as [key, spec] (key)}
 				<ParameterControl
 					spec={{ ...spec, label: labels[key] ?? spec.label }}
-					value={params[key]}
-					actual={status.last_inference[key]}
-					actualLabel="Last request"
-					inheritActual={false}
+					value={displayedParam(key)}
+					actual={status.inference[key]}
+					disabled={spec.disabled ?? false}
 					onChange={(value) => setInference(key, value)}
 				/>
 			{/each}
@@ -117,7 +132,7 @@
 				<ParameterControl
 					spec={{ ...spec, label: labels[key] ?? spec.label }}
 					value={draft[key]}
-					actual={instance?.config?.[key]}
+					actual={status.runtime_load[key] ?? instance?.config?.[key]}
 					disabled={busy || $user?.role !== 'admin'}
 					onChange={(value) => {
 						const next = { ...draft };
@@ -138,6 +153,6 @@
 			{/if}
 		</details>
 	{:else}
-		<button type="button" on:click={refresh}>{$i18n.t('Retry')}</button>
+		<button type="button" on:click={() => refresh(true)}>{$i18n.t('Retry')}</button>
 	{/if}
 </div>

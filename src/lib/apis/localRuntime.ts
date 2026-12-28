@@ -9,6 +9,9 @@ export type ParameterSpec = {
 	max?: number;
 	step?: number;
 	initial?: number | boolean;
+	disabled?: boolean;
+	on_value?: string;
+	off_value?: string;
 };
 
 export type RuntimeStatus = {
@@ -18,6 +21,10 @@ export type RuntimeStatus = {
 	managed_instance: string | null;
 	desired: Record<string, number | boolean>;
 	last_inference: Record<string, number | boolean>;
+	inference: Record<string, number | boolean>;
+	inference_disabled: string[];
+	runtime_load: Record<string, number | boolean>;
+	settings_error?: string;
 	active_requests: number;
 	sessions: number;
 	idle_seconds: number;
@@ -28,7 +35,7 @@ export type RuntimeStatus = {
 };
 
 export async function localRuntime(
-	operation: 'status' | 'lease' | 'release' | 'configure',
+	operation: 'status' | 'prepare' | 'lease' | 'release' | 'configure',
 	model: string,
 	options: { session?: string; config?: Record<string, unknown> } = {}
 ) {

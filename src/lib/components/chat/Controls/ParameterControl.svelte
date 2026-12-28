@@ -26,11 +26,13 @@
 	<div class="flex items-center justify-between gap-2">
 		<span class="text-xs font-medium" title={spec.description}>{spec.label}</span>
 		<Switch
-			state={enabled}
+			state={spec.kind === 'bool' ? Boolean(displayed) : enabled}
 			{disabled}
 			ariaLabel={spec.label}
 			on:change={(event) =>
-				onChange(event.detail ? (actual ?? spec.initial ?? spec.min ?? 0) : null)}
+				spec.kind === 'bool'
+					? onChange(event.detail)
+					: onChange(event.detail ? (actual ?? spec.initial ?? spec.min ?? 0) : null)}
 		/>
 	</div>
 	<div class="flex items-center justify-between gap-2 text-xs text-base-500 dark:text-base-400">
@@ -46,12 +48,12 @@
 		>
 	</div>
 	{#if spec.kind === 'bool'}
-		<Switch
-			state={Boolean(displayed)}
-			disabled={disabled || !enabled}
-			ariaLabel={spec.label + ' ' + $i18n.t('Value')}
-			on:change={(event) => onChange(event.detail)}
-		/>
+		{#if enabled}<button
+				type="button"
+				{disabled}
+				on:click={() => onChange(null)}
+				class="text-xs text-base-500">{$i18n.t('Default')}</button
+			>{/if}
 	{:else}
 		<div class="flex items-center gap-3">
 			{#if typeof spec.max === 'number'}

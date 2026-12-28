@@ -517,7 +517,7 @@ async def local_runtime(
     user=Depends(get_verified_user),
 ):
     """Use the model's configured provider; never accept an upstream URL or key from a browser."""
-    if operation not in {'status', 'lease', 'release', 'configure'}:
+    if operation not in {'status', 'prepare', 'lease', 'release', 'configure'}:
         raise HTTPException(404, 'Unknown runtime operation')
     if operation == 'configure' and user.role != 'admin':
         raise HTTPException(403, 'Only administrators can change model load settings')
@@ -555,7 +555,7 @@ async def local_runtime(
             headers=headers,
             cookies=cookies,
             ssl=AIOHTTP_CLIENT_SESSION_SSL,
-            timeout=aiohttp.ClientTimeout(total=660 if operation == 'configure' else 30),
+            timeout=aiohttp.ClientTimeout(total=660 if operation in {'configure', 'prepare'} else 60),
         ) as response:
             data = await response.json(loads=JSONCodec.loads)
             return JSONResponse(status_code=response.status, content=data)
