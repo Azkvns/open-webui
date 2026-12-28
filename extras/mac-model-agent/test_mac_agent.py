@@ -1,0 +1,272 @@
+import asyncio
+import copy
+import io
+import json
+import plistlib
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+from pathlib import Path
+from unittest.mock import patch
+
+import httpx
+import install as installer
+from fastapi import HTTPException
+from mac_agent import Manager, Settings, create_app, schema, validate_values
+
+
+class Runtime:
+    def __init__(self):
+        self.models = [
+            dict(type='llm', key=key, format=fmt, max_context_length=32768, loaded_instances=[])
+            for key, fmt in [('gguf', 'gguf'), ('mlx', 'mlx')]
+        ]
+        self.calls = []
+        self.counter = 0
+        self.generation_started = asyncio.Event()
+        self.generation_finish = asyncio.Event()
+        self.block_generation = False
+        self.fail_generation = False
+
+    async def handle(self, request):
+        path = request.url.path
+        body = json.loads(request.content) if request.content else {}
+        self.calls.append((path, body))
+        if path == '/api/v1/models':
+            return httpx.Response(200, json={'models': copy.deepcopy(self.models)})
+        if path == '/api/v1/models/load':
+            model = next(item for item in self.models if item['key'] == body['model'])
+            self.counter += 1
+            instance = f'instance-{self.counter}'
+            config = {key: value for key, value in body.items() if key not in ('model', 'echo_load_config')}
+            model['loaded_instances'] = [dict(id=instance, config=config)]
+            return httpx.Response(200, json=dict(instance_id=instance, load_config=config, status='loaded'))
+        if path == '/api/v1/models/unload':
+            for model in self.models:
+                model['loaded_instances'] = [
+                    item for item in model['loaded_instances'] if item['id'] != body['instance_id']
+                ]
+            return httpx.Response(200, json={'ok': True})
+        if path == '/v1/chat/completions':
+            self.generation_started.set()
+            if self.block_generation:
+                await self.generation_finish.wait()
+            if self.fail_generation:
+                return httpx.Response(500, json={'error': 'upstream failure'})
+            if body.get('stream'):
+                return httpx.Response(
+                    200, text='data: {"choices":[]}\n\ndata: [DONE]\n\n', headers={'content-type': 'text/event-stream'}
+                )
+            return httpx.Response(200, json={'choices': [{'message': {'content': 'ok'}}]})
+        return httpx.Response(404)
+
+
+class AgentTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.now = 0
+        self.runtime = Runtime()
+        self.settings = Settings(
+            token='a' * 40, lms='/not-needed', idle_seconds=30, state_file=str(Path(self.directory.name) / 'state.json')
+        )
+        self.upstream = httpx.AsyncClient(base_url='http://runtime', transport=httpx.MockTransport(self.runtime.handle))
+        self.manager = Manager(self.settings, self.upstream, lambda: self.now)
+        self.client = httpx.AsyncClient(
+            base_url='http://agent',
+            transport=httpx.ASGITransport(app=create_app(self.settings, self.manager)),
+            headers={'Authorization': 'Bearer ' + self.settings.token},
+        )
+
+    async def asyncTearDown(self):
+        await self.client.aclose()
+        await self.upstream.aclose()
+        self.directory.cleanup()
+
+    async def call(self, operation, **kwargs):
+        return await self.client.post('/v1/runtime/' + operation, json={'model': 'gguf', **kwargs})
+
+    async def generate(self, model='gguf', **kwargs):
+        return await self.client.post('/v1/chat/completions', json={'model': model, 'messages': [], **kwargs})
+
+    async def test_authentication_precedes_runtime_start(self):
+        response = await self.client.get('/v1/models', headers={'Authorization': 'Bearer wrong'})
+        self.assertEqual(response.status_code, 401)
+        self.assertEqual(self.runtime.calls, [])
+
+    async def test_listing_does_not_load_model(self):
+        response = await self.client.get('/v1/models')
+        self.assertTrue(response.json()['data'][0]['mac_agent'])
+        self.assertFalse(any(path.endswith('/load') for path, _ in self.runtime.calls))
+
+    async def test_mlx_has_no_gguf_load_controls(self):
+        response = await self.client.post('/v1/runtime/status', json={'model': 'mlx'})
+        self.assertEqual(set(response.json()['schema']['load']), {'context_length'})
+        response = await self.client.post(
+            '/v1/runtime/configure', json={'model': 'mlx', 'config': {'flash_attention': True}}
+        )
+        self.assertEqual(response.status_code, 422)
+
+    async def test_config_persists_without_loading(self):
+        response = await self.call('configure', config={'context_length': 2048})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(self.manager.desired['gguf']['context_length'], 2048)
+        self.assertEqual(self.runtime.models[0]['loaded_instances'], [])
+        self.assertEqual(Manager(self.settings, self.upstream).desired, self.manager.desired)
+
+    async def test_parallel_requests_load_only_once(self):
+        responses = await asyncio.gather(self.generate(), self.generate())
+        self.assertEqual([item.status_code for item in responses], [200, 200])
+        self.assertEqual(self.runtime.counter, 1)
+        self.assertEqual(self.manager.active['gguf'], 0)
+        forwarded = [body for path, body in self.runtime.calls if path == '/v1/chat/completions']
+        self.assertTrue(all(item['model'] == 'instance-1' for item in forwarded))
+
+    async def test_expired_leases_eventually_release_memory(self):
+        await self.call('lease', session='tab-a')
+        await self.call('lease', session='tab-b')
+        await self.generate()
+        await self.call('release', session='tab-a')
+        self.now = 60
+        await self.manager.sweep()
+        self.assertTrue(self.manager.owned)
+        self.now = 100
+        await self.manager.sweep()
+        self.assertFalse(self.manager.owned)
+
+    async def test_active_request_blocks_unload_and_reconfigure(self):
+        self.runtime.block_generation = True
+        task = asyncio.create_task(self.generate())
+        await self.runtime.generation_started.wait()
+        self.now = 100
+        await self.manager.sweep()
+        self.assertTrue(self.manager.owned)
+        response = await self.call('configure', config={'context_length': 2048})
+        self.assertEqual(response.status_code, 409)
+        self.runtime.generation_finish.set()
+        await task
+        self.now = 131
+        await self.manager.sweep()
+        self.assertFalse(self.manager.owned)
+
+    async def test_upstream_error_releases_request(self):
+        self.runtime.fail_generation = True
+        self.assertEqual((await self.generate()).status_code, 500)
+        self.assertEqual(self.manager.active['gguf'], 0)
+
+    async def test_cancelled_generation_releases_request(self):
+        self.runtime.block_generation = True
+        task = asyncio.create_task(self.generate())
+        await self.runtime.generation_started.wait()
+        task.cancel()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertEqual(self.manager.active['gguf'], 0)
+
+    async def test_cold_runtime_starts_once_for_concurrent_requests(self):
+        started = False
+        commands = []
+        original = self.runtime.handle
+
+        async def handler(request):
+            if not started:
+                raise httpx.ConnectError('offline', request=request)
+            return await original(request)
+
+        async def command(*args):
+            nonlocal started
+            commands.append(args)
+            await asyncio.sleep(0)
+            if args[:2] == ('server', 'start'):
+                started = True
+
+        self.upstream._transport = httpx.MockTransport(handler)
+        self.manager.command = command
+        responses = await asyncio.gather(self.client.get('/v1/models'), self.client.get('/v1/models'))
+        self.assertTrue(all(item.status_code == 200 for item in responses))
+        self.assertEqual(len(commands), 2)
+        self.assertIn('--bind', commands[1])
+        self.assertIn('127.0.0.1', commands[1])
+
+    async def test_stream_is_forwarded_and_releases_request(self):
+        response = await self.generate(stream=True)
+        self.assertIn('data: [DONE]', response.text)
+        self.assertEqual(self.manager.active['gguf'], 0)
+
+    async def test_reload_reports_actual_config_and_new_instance(self):
+        await self.generate()
+        response = await self.call('configure', config={'context_length': 2048, 'flash_attention': True})
+        self.assertEqual(response.status_code, 200)
+        status = response.json()
+        self.assertEqual(status['managed_instance'], 'instance-2')
+        self.assertEqual(status['instances'][0]['config']['context_length'], 2048)
+
+    async def test_other_active_session_prevents_eviction(self):
+        await self.generate()
+        await self.call('lease', session='tab-a')
+        self.assertEqual((await self.generate(model='mlx')).status_code, 409)
+        await self.call('release', session='tab-a')
+        self.assertEqual((await self.generate(model='mlx')).status_code, 200)
+        self.assertEqual(set(self.manager.owned), {'mlx'})
+
+    async def test_does_not_adopt_or_unload_external_instances(self):
+        self.runtime.models[0]['loaded_instances'] = [dict(id='external', config={})]
+        self.assertEqual((await self.generate()).status_code, 409)
+        self.now = 100
+        await self.manager.sweep()
+        self.assertEqual(self.runtime.models[0]['loaded_instances'][0]['id'], 'external')
+
+    async def test_recovers_owned_instances_after_restart(self):
+        await self.generate()
+        recovered = Manager(self.settings, self.upstream, lambda: self.now)
+        self.assertEqual(recovered.owned, self.manager.owned)
+        self.now = 31
+        await recovered.sweep()
+        self.assertFalse(recovered.owned)
+
+    async def test_bounds_and_types_are_validated(self):
+        for config in (
+            {'context_length': 16384},
+            {'context_length': 512.5},
+            {'context_length': True},
+            {'flash_attention': 'yes'},
+            {'unknown': 1},
+        ):
+            self.assertEqual((await self.call('configure', config=config)).status_code, 422)
+        for value in (float('nan'), float('inf'), -1, True):
+            with self.assertRaises(HTTPException):
+                validate_values({'temperature': value}, schema(self.runtime.models[0], 8192)['inference'])
+        self.assertEqual((await self.generate(temperature=3)).status_code, 422)
+
+
+class InstallerTests(unittest.TestCase):
+    def test_launch_agent_uses_private_config_and_preserves_token(self):
+        with tempfile.TemporaryDirectory(prefix='mac agent ') as directory:
+            home = Path(directory)
+            lms = home / 'lms'
+            lms.touch()
+            arguments = ['install.py', '--lms', str(lms), '--bind', '192.168.1.20']
+            output = io.StringIO()
+            with (
+                patch.object(installer.sys, 'platform', 'darwin'),
+                patch.object(installer.Path, 'home', return_value=home),
+                patch.object(installer.sys, 'argv', arguments),
+                patch.object(installer.subprocess, 'run') as command,
+                redirect_stdout(output),
+            ):
+                installer.main()
+                target = home / 'Library/Application Support/OpenWebUIModelAgent'
+                config_path = target / 'config.json'
+                original = json.loads(config_path.read_text())
+                self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(original['token'], output.getvalue())
+                installer.main()
+                self.assertEqual(json.loads(config_path.read_text())['token'], original['token'])
+                plist_path = home / 'Library/LaunchAgents/local.openwebui.model-agent.plist'
+                plist = plistlib.loads(plist_path.read_bytes())
+                self.assertEqual(plist['ProgramArguments'][-1], str(config_path))
+                self.assertTrue(plist['KeepAlive'])
+                self.assertEqual(command.call_args.args[0][:2], ['launchctl', 'bootstrap'])
+
+
+if __name__ == '__main__':
+    unittest.main()

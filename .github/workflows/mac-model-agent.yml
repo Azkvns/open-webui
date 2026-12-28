@@ -1,0 +1,26 @@
+name: Mac model agent
+
+on:
+  pull_request:
+    paths: ['extras/mac-model-agent/**', '.github/workflows/mac-model-agent.yml']
+  push:
+    branches: [main, dev]
+    paths: ['extras/mac-model-agent/**', '.github/workflows/mac-model-agent.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  agent:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-14]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+      - run: python -m pip install -r extras/mac-model-agent/requirements.txt
+      - run: python -m unittest discover -s extras/mac-model-agent -v
+      - run: python extras/mac-model-agent/install.py --help
