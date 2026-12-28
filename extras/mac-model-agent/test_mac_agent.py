@@ -431,9 +431,9 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(gpu_setting({'gpu': {'ratio': 'off'}}, None), 0)
         self.assertIsNone(gpu_setting({'gpu': {'ratio': 'auto'}}, 33))
         for value, expected in [('all', 33), ('-1', 33), ('0', 0), ('auto', None)]:
-            load = {'llamaCppArgumentsOverride': {
-                'enabled': True, 'overrideParameters': [{'key': '-ngl', 'value': value}]
-            }}
+            load = {
+                'llamaCppArgumentsOverride': {'enabled': True, 'overrideParameters': [{'key': '-ngl', 'value': value}]}
+            }
             self.assertEqual(gpu_setting(load, 33), expected)
 
     async def test_docker_starts_llmster_through_launcher_and_retries_runtime(self):
