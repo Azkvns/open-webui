@@ -1,0 +1,14 @@
+services:
+  mac-model-agent:
+    build: .
+    user: '${LOCAL_UID:?Run configure-docker.py first}:${LOCAL_GID:?Run configure-docker.py first}'
+    restart: unless-stopped
+    ports:
+      - '1235:1235'
+    volumes:
+      - ./docker-config:/config:ro
+      - ./docker-state:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

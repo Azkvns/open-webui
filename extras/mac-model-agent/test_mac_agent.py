@@ -3,6 +3,8 @@ import copy
 import io
 import json
 import plistlib
+import runpy
+import shutil
 import tempfile
 import unittest
 from contextlib import redirect_stdout
@@ -187,6 +189,47 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('--bind', commands[1])
         self.assertIn('127.0.0.1', commands[1])
 
+    async def test_container_mode_never_launches_native_commands(self):
+        self.settings.start_runtime = False
+
+        async def offline(request):
+            raise httpx.ConnectError('Mac is offline', request=request)
+
+        self.upstream._transport = httpx.MockTransport(offline)
+
+        async def forbidden(*args):
+            self.fail('Container mode must not execute a macOS command')
+
+        self.manager.command = forbidden
+        response = await self.client.get('/v1/models')
+        self.assertEqual(response.status_code, 503)
+        self.assertIn('container mode', response.json()['detail'])
+
+    async def test_container_mode_uses_host_api_for_model_lifecycle(self):
+        self.settings.start_runtime = False
+
+        async def forbidden(*args):
+            self.fail('Container mode must only use the native HTTP API')
+
+        self.manager.command = forbidden
+        self.assertEqual((await self.generate()).status_code, 200)
+        self.now = 31
+        await self.manager.sweep()
+        self.assertFalse(self.manager.owned)
+
+    async def test_runtime_url_is_configurable_without_lms(self):
+        settings = Settings(
+            token='a' * 40,
+            start_runtime=False,
+            runtime_url='http://host.docker.internal:1234',
+            state_file=self.settings.state_file,
+        )
+        manager = Manager(settings)
+        try:
+            self.assertEqual(str(manager.client.base_url), 'http://host.docker.internal:1234')
+        finally:
+            await manager.client.aclose()
+
     async def test_stream_is_forwarded_and_releases_request(self):
         response = await self.generate(stream=True)
         self.assertIn('data: [DONE]', response.text)
@@ -239,6 +282,45 @@ class AgentTests(unittest.IsolatedAsyncioTestCase):
 
 
 class InstallerTests(unittest.TestCase):
+    def test_docker_config_preserves_token_and_uses_host_file_ownership(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = root / 'configure-docker.py'
+            shutil.copyfile(Path(__file__).with_name('configure-docker.py'), script)
+            with patch('sys.argv', [str(script)]), redirect_stdout(io.StringIO()) as output:
+                runpy.run_path(str(script), run_name='__main__')
+                path = root / 'docker-config/config.json'
+                config = json.loads(path.read_text())
+                self.assertFalse(config['start_runtime'])
+                self.assertEqual(config['runtime_url'], 'http://host.docker.internal:1234')
+                self.assertEqual(config['state_file'], '/data/state.json')
+                self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+                self.assertNotIn(config['token'], output.getvalue())
+                self.assertIn('LOCAL_UID=', (root / '.env').read_text())
+                runpy.run_path(str(script), run_name='__main__')
+                self.assertEqual(json.loads(path.read_text())['token'], config['token'])
+
+    def test_runtime_only_installs_llmster_startup_without_python_environment(self):
+        with tempfile.TemporaryDirectory(prefix='mac runtime ') as directory:
+            home = Path(directory)
+            lms = home / 'lms'
+            lms.touch()
+            args = ['install.py', '--runtime-only', '--lms', str(lms), '--bind', '0.0.0.0']
+            with (
+                patch.object(installer.sys, 'platform', 'darwin'),
+                patch.object(installer.Path, 'home', return_value=home),
+                patch.object(installer.sys, 'argv', args),
+                patch.object(installer.subprocess, 'run') as command,
+                redirect_stdout(io.StringIO()),
+            ):
+                installer.main()
+                plist_path = home / 'Library/LaunchAgents/local.openwebui.llmster.plist'
+                plist = plistlib.loads(plist_path.read_bytes())
+                self.assertEqual(plist['ProgramArguments'][-2:], [str(lms), '0.0.0.0'])
+                self.assertTrue(plist['RunAtLoad'])
+                self.assertFalse((home / 'Library/Application Support/OpenWebUIModelAgent/venv').exists())
+                self.assertFalse(any('pip' in call.args[0] for call in command.call_args_list))
+
     def test_launch_agent_uses_private_config_and_preserves_token(self):
         with tempfile.TemporaryDirectory(prefix='mac agent ') as directory:
             home = Path(directory)

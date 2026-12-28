@@ -1,10 +1,41 @@
 # Local model service for macOS
 
-Open WebUI stays on the home Linux server. The Mac runs a small authenticated gateway on port 1235. The WebUI backend connects to the Mac over the LAN as an OpenAI-compatible provider; phones and browsers connect only to WebUI. The gateway starts **llmster** and its loopback HTTP server on the first authenticated model request. Models load on the first generation, not on model-list refreshes.
+Open WebUI stays on the home Linux server. The Mac runs a small authenticated gateway on port 1235, either in Docker or as a native service. The WebUI backend connects to the Mac over the LAN as an OpenAI-compatible provider; phones and browsers connect only to WebUI. **llmster always runs natively on macOS** to retain access to Metal. Models load on the first generation, not on model-list refreshes.
 
 llmster is LM Studio's standalone runtime, without the desktop app. It can serve the existing GGUF models and MLX models supported by its installed engines. No format conversion is performed by this service.
 
-## Install on the Mac
+## Docker gateway + native llmster
+
+Run the Docker container on the Mac, alongside the native llmster process. Docker contains only the Python gateway, its configuration and its ownership/session state. It contains neither model files nor the inference engine, and needs no GPU passthrough or Docker socket.
+
+Requirements: Docker Desktop on the Mac, Python 3.11+ for the setup scripts, and standalone llmster installed using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download/import the models first. From this checkout on the Mac:
+
+```sh
+python3 extras/mac-model-agent/install.py --runtime-only --bind 0.0.0.0
+cd extras/mac-model-agent
+python3 configure-docker.py
+docker compose up -d --build
+```
+
+The first command installs **only llmster startup** as a native user LaunchAgent. It does not install a native gateway or a Python environment on the Mac. It starts `lms daemon up` followed by the native HTTP server, and repeats this at login. Binding to `0.0.0.0` makes the native API reachable through Docker Desktop's `host.docker.internal`; enable LM Studio API authentication and put that separate token in `docker-config/config.json` as `runtime_token` when using a LAN bind. If llmster already starts and serves automatically, skip the first command.
+
+The setup script creates a private `docker-config/config.json`, a writable `docker-state` directory, and a `.env` containing only the local UID/GID so the non-root container can access its bind mounts. Copy `token` from that JSON to the API key of WebUI's server-managed connection at `http://YOUR_MAC_LAN_IP:1235/v1`. The files are ignored by Git and excluded from the Docker build context. Re-running setup preserves the gateway token and existing runtime token.
+
+The container uses `runtime_url=http://host.docker.internal:1234` and `start_runtime=false`. It loads, reloads and unloads models using llmster's native API, preserving Metal/MLX execution on the Mac. **The container cannot start a stopped macOS process**: the lightweight native llmster server remains available, while model weights are loaded only when needed. If the Mac or llmster is unavailable, the gateway returns 503 and retries access on the next request.
+
+If the native HTTP server listens on another port, pass `--runtime-url http://host.docker.internal:PORT` to the setup script. After editing configuration, restart with `docker compose restart`. Do not run both the native gateway and the container on the same port. Enable Docker Desktop startup at login if the container should recover automatically after a Mac reboot.
+
+Useful commands:
+
+```sh
+docker compose logs -f
+docker compose down
+docker compose up -d --build
+```
+
+`docker compose down` preserves the bind-mounted settings and ownership state. To remove the optional native llmster startup entry, use `python3 extras/mac-model-agent/install.py --runtime-only --uninstall` from the repository root. This removes its LaunchAgent but does not force-stop the shared llmster runtime.
+
+## Native gateway alternative
 
 Requirements: macOS, Python 3.11 or newer, and the standalone `lms`/llmster installation. Install llmster using the [official instructions](https://lmstudio.ai/docs/developer/core/headless). Download or import the models using LM Studio or `lms` first; this service does not download arbitrary models from browser requests.
 
@@ -23,9 +54,9 @@ The installer prints the configuration file location. Copy its `token` value int
 - API type: Chat Completions
 - Discover models automatically; leave manual model IDs empty
 
-The agent token stays in WebUI's backend connection configuration. Browsers communicate with WebUI, not directly with the Mac service. Do not select a browser/direct connection. For non-admin users, register/share the model through the existing model access controls.
+In both modes, the agent token stays in WebUI's backend connection configuration. Browsers communicate with WebUI, not directly with the Mac service. Do not select a browser/direct connection. For non-admin users, register/share the model through the existing model access controls.
 
-Use a dedicated llmster runtime for this workflow. Stop the desktop app's server if it already occupies port 1234. The upstream server is started on `127.0.0.1` only. If the LM Studio server requires authentication, put its separate token in `runtime_token` in the agent configuration.
+Use a dedicated llmster runtime for this workflow. Stop the desktop app's server if it already occupies port 1234. In native-gateway mode the upstream server is started on `127.0.0.1` only. If the LM Studio server requires authentication, put its separate token in `runtime_token` in the gateway configuration.
 
 Refresh the WebUI model list after adding the connection. In a chat, open Model controls → Advanced Params. Local models show a Mac panel with generation controls and a Model loading section. The ordinary generation panel also exposes common controls immediately for other providers.
 

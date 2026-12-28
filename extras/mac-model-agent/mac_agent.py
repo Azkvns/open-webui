@@ -26,7 +26,9 @@ log = logging.getLogger(__name__)
 class Settings(BaseModel):
     model_config = ConfigDict(extra='forbid')
     token: str = Field(min_length=32)
-    lms: str
+    lms: str = ''
+    start_runtime: bool = True
+    runtime_url: str | None = None
     bind: str = '127.0.0.1'
     port: int = Field(default=1235, ge=1, le=65535)
     runtime_port: int = Field(default=1234, ge=1, le=65535)
@@ -94,7 +96,7 @@ class Manager:
     def __init__(self, settings, client=None, clock=time.monotonic):
         self.settings = settings
         self.client = client or httpx.AsyncClient(
-            base_url=f'http://127.0.0.1:{settings.runtime_port}',
+            base_url=settings.runtime_url or f'http://127.0.0.1:{settings.runtime_port}',
             headers={'Authorization': f'Bearer {settings.runtime_token}'} if settings.runtime_token else {},
             timeout=httpx.Timeout(600, connect=10),
             trust_env=False,
@@ -155,6 +157,12 @@ class Manager:
                     return
             except httpx.TransportError:
                 pass
+            if not self.settings.start_runtime:
+                raise HTTPException(
+                    503, 'Start llmster and its HTTP server on the Mac; container mode cannot launch macOS processes'
+                )
+            if not self.settings.lms:
+                raise HTTPException(503, 'Set the local lms path or use start_runtime=false')
             await self.command('daemon', 'up')
             await self.command('server', 'start', '--bind', '127.0.0.1', '--port', str(self.settings.runtime_port))
             try:

@@ -24,3 +24,39 @@ jobs:
       - run: python -m pip install -r extras/mac-model-agent/requirements.txt
       - run: python -m unittest discover -s extras/mac-model-agent -v
       - run: python extras/mac-model-agent/install.py --help
+
+  container:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5.1.0
+      - run: python3 extras/mac-model-agent/configure-docker.py
+      - run: docker compose -f extras/mac-model-agent/compose.yaml up -d --build
+      - name: Check authentication and unavailable native host
+        run: |
+          python3 - <<'PY'
+          import json, time
+          from pathlib import Path
+          from urllib.request import Request, urlopen
+          from urllib.error import HTTPError, URLError
+          token = json.loads(Path('extras/mac-model-agent/docker-config/config.json').read_text())['token']
+          url = 'http://127.0.0.1:1235/v1/models'
+          for attempt in range(20):
+              try:
+                  urlopen(url, timeout=5)
+              except HTTPError as error:
+                  assert error.code == 401, error.code
+                  break
+              except URLError:
+                  if attempt == 19:
+                      raise
+                  time.sleep(1)
+          request = Request(url, headers={'Authorization': 'Bearer ' + token})
+          try:
+              urlopen(request, timeout=15)
+              raise AssertionError('No native runtime should be available on this runner')
+          except HTTPError as error:
+              assert error.code == 503, error.code
+          print('Container authentication and API-only runtime handling passed')
+          PY
+      - if: always()
+        run: docker compose -f extras/mac-model-agent/compose.yaml down

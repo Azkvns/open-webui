@@ -17,10 +17,13 @@ def main():
     parser.add_argument('--port', type=int, default=1235)
     parser.add_argument('--lms', type=Path, default=Path.home() / '.lmstudio/bin/lms')
     parser.add_argument('--uninstall', action='store_true')
+    parser.add_argument(
+        '--runtime-only', action='store_true', help='Install only native llmster startup for the Docker gateway'
+    )
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('This installer requires macOS')
-    label = 'local.openwebui.model-agent'
+    label = 'local.openwebui.llmster' if args.runtime_only else 'local.openwebui.model-agent'
     target = Path.home() / 'Library/Application Support/OpenWebUIModelAgent'
     plist = Path.home() / 'Library/LaunchAgents' / f'{label}.plist'
     domain = f'gui/{os.getuid()}'
@@ -33,6 +36,32 @@ def main():
         parser.error('Install llmster first or pass the absolute path with --lms')
     target.mkdir(parents=True, exist_ok=True, mode=0o700)
     os.chmod(target, 0o700)
+    if args.runtime_only:
+        # A fixed shell program receives the binary path as an argument, not shell source.
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        with plist.open('wb') as stream:
+            plistlib.dump(
+                {
+                    'Label': label,
+                    'ProgramArguments': [
+                        '/bin/sh',
+                        '-c',
+                        '"$1" daemon up && exec "$1" server start --bind "$2" --port 1234',
+                        'llmster-start',
+                        str(args.lms.expanduser().resolve()),
+                        args.bind,
+                    ],
+                    'RunAtLoad': True,
+                    'KeepAlive': {'SuccessfulExit': False},
+                    'ThrottleInterval': 30,
+                    'EnvironmentVariables': {'PATH': f'{args.lms.parent}:/usr/bin:/bin:/usr/sbin:/sbin'},
+                },
+                stream,
+            )
+        subprocess.run(['launchctl', 'bootout', domain, str(plist)], check=False, capture_output=True)
+        subprocess.run(['launchctl', 'bootstrap', domain, str(plist)], check=True)
+        print('Native llmster startup installed. No gateway or Python environment was installed on the Mac.')
+        return
     config_path = target / 'config.json'
     config = (
         json.loads(config_path.read_text())
